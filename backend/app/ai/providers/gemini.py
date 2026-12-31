@@ -2,19 +2,21 @@
 
 import os
 import time
+from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
 
+from anyio import CancelScope, to_thread
 from dotenv import load_dotenv
 from google import genai
 from google.genai import errors, types
 
 from app.ai.messages import Message, normalize_messages
-from app.ai.providers.base import LLMProvider
+from app.ai.providers.base import LLMProvider, StreamChunk
 
 
 class GeminiProvider(LLMProvider):
-    """Synchronous Gemini provider compatible with ``LLMProvider``."""
+    """Gemini provider with synchronous generation and async streaming."""
 
     def __init__(
         self,
@@ -41,7 +43,9 @@ class GeminiProvider(LLMProvider):
             ),
         )
 
-    def generate(self, messages: list[Message]) -> str:
+    def _prepare_request(
+        self, messages: list[Message]
+    ) -> tuple[list[types.Content], types.GenerateContentConfig]:
         normalized = normalize_messages(messages)
         system_instruction = "\n\n".join(
             message.content for message in normalized if message.role == "system"
@@ -59,7 +63,10 @@ class GeminiProvider(LLMProvider):
             max_output_tokens=self.max_tokens,
             temperature=self.temperature,
         )
+        return contents, config
 
+    def generate(self, messages: list[Message]) -> str:
+        contents, config = self._prepare_request(messages)
         started = time.perf_counter()
         try:
             response = self.client.models.generate_content(
@@ -90,6 +97,31 @@ class GeminiProvider(LLMProvider):
             "finish_reason": _finish_reason(response),
         }
         return getattr(response, "text", None) or ""
+
+    async def stream(self, messages: list[Message]) -> AsyncGenerator[StreamChunk, None]:
+        contents, config = self._prepare_request(messages)
+        responses = await self.client.aio.models.generate_content_stream(
+            model=self.model, contents=contents, config=config
+        )
+        try:
+            async for response in responses:
+                usage = response.usage_metadata
+                yield StreamChunk(
+                    text=response.text or "",
+                    input_tokens=usage.prompt_token_count if usage else None,
+                    output_tokens=usage.candidates_token_count if usage else None,
+                    total_tokens=usage.total_token_count if usage else None,
+                    finish_reason=_finish_reason(response),
+                )
+        finally:
+            with CancelScope(shield=True):
+                await responses.aclose()
+
+    async def aclose(self) -> None:
+        try:
+            await self.client.aio.aclose()
+        finally:
+            await to_thread.run_sync(self.client.close)
 
 
 def _get(obj: Any, name: str) -> object | None:

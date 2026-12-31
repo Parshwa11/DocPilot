@@ -4,8 +4,9 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from app.chat import ChatConfigurationError, generate_reply
+from app.chat import ChatConfigurationError, generate_reply, stream_reply
 from app.schemas import ChatRequest, ChatResponse
+from app.sse import SSEStreamResponse
 
 app = FastAPI(title="DocPilot")
 
@@ -50,3 +51,13 @@ def chat(request: ChatRequest) -> ChatResponse:
             status_code=502,
             detail={"request_id": str(request_id), "message": "Chat provider failed."},
         ) from None
+
+
+@app.post(
+    "/chat/stream",
+    status_code=200,
+    response_class=SSEStreamResponse,
+    responses={200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}}},
+)
+async def chat_stream(request: ChatRequest) -> SSEStreamResponse:
+    return SSEStreamResponse(stream_reply(request.messages, uuid4()))
